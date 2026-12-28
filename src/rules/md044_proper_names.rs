@@ -108,6 +108,7 @@ impl FallbackDelimiters {
 ///   names: []                # List of proper names to check for correct capitalization
 ///   code-blocks: false       # Whether to check code blocks (default: false)
 ///   whole-words: false       # Treat hyphen/snake-case compounds as whole tokens
+///   joined-variants: false   # Check for missing spaces in configured names
 /// ```
 ///
 /// Example configuration:
@@ -137,7 +138,8 @@ impl FallbackDelimiters {
 /// ## Fix Behavior
 ///
 /// When fixing issues, this rule replaces incorrect capitalization with the correct form
-/// as defined in the configuration.
+/// as defined in the configuration. This rule also restores missing dots in dotless variants
+/// of configured names, and missing spaces in joined variants if `joined-variants` is enabled.
 ///
 #[derive(Clone)]
 pub struct MD044ProperNames {
@@ -202,6 +204,24 @@ impl MD044ProperNames {
         }
     }
 
+    // Create the joined variant of a proper name if the `joined-variants` config is
+    // enabled and the proper name consists of multiple words separated by spaces
+    fn create_joined_variant(config: &MD044Config, lower_name: &str) -> Option<String> {
+        if !config.joined_variants || !lower_name.trim_matches(' ').contains(' ') {
+            return None;
+        }
+
+        let start = lower_name.find(|c| c != ' ').unwrap();
+        let end = lower_name.trim_end_matches(' ').len();
+        let middle = &lower_name[start..end];
+
+        let mut joined = String::with_capacity(lower_name.len());
+        joined.push_str(&lower_name[..start]);
+        joined.extend(middle.split(' '));
+        joined.push_str(&lower_name[end..]);
+        Some(joined)
+    }
+
     // Create a combined regex pattern for all proper names
     fn create_combined_pattern(config: &MD044Config) -> Option<String> {
         if config.names.is_empty() {
@@ -223,6 +243,10 @@ impl MD044ProperNames {
                 let lower_name_no_dots = lower_name.replace('.', "");
                 if lower_name != lower_name_no_dots {
                     variations.push(escape_regex(&lower_name_no_dots));
+                }
+
+                if let Some(joined) = Self::create_joined_variant(config, &lower_name) {
+                    variations.push(escape_regex(&joined));
                 }
 
                 // Add ASCII-normalized versions for common accented characters
@@ -259,6 +283,10 @@ impl MD044ProperNames {
             let lower_no_dots = lower_name.replace('.', "");
             if lower_name != lower_no_dots {
                 variants.entry(lower_no_dots).or_insert(index);
+            }
+
+            if let Some(joined) = Self::create_joined_variant(config, &lower_name) {
+                variants.entry(joined).or_insert(index);
             }
 
             let ascii_normalized = Self::ascii_normalize(&lower_name);
@@ -1406,6 +1434,138 @@ mod tests {
         let fixed = rule.fix(&ctx).unwrap();
         assert_eq!(fixed, "`abc` [label](https://example.test/abc) My App x-my app-y\n");
         assert_eq!(rule.fix(&create_context(&fixed)).unwrap(), fixed);
+    }
+
+    fn joined_variant_rule(names: &[&str]) -> MD044ProperNames {
+        MD044ProperNames::from_config_struct(MD044Config {
+            names: names.iter().map(|name| (*name).to_string()).collect(),
+            joined_variants: true,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn joined_variants_are_off_by_default() {
+        let rule = MD044ProperNames::new(vec!["VS Code".to_string()], false);
+        let content = "Open the cloned repository in vscode.\n\
+                       Close vs code when you're done.\n";
+        let expected = "Open the cloned repository in vscode.\n\
+                        Close VS Code when you're done.\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "Only the spaced spelling should be flagged, got: {warnings:?}"
+        );
+        assert_eq!(warnings[0].message, "Proper name 'vs code' should be 'VS Code'");
+        assert_eq!(rule.fix(&ctx).unwrap(), expected);
+    }
+
+    #[test]
+    fn joined_variants_match_case_insensitively_and_restore_spaces() {
+        let rule = joined_variant_rule(&["VS Code", "Tailwind CSS"]);
+        let content = "Open the cloned repository in vscode.\n\
+                       The stylesheet is built with TailwindCSS.\n";
+        let expected = "Open the cloned repository in VS Code.\n\
+                        The stylesheet is built with Tailwind CSS.\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 2, "Both joined names should be flagged: {warnings:?}");
+        assert_eq!(warnings[0].message, "Proper name 'vscode' should be 'VS Code'");
+        assert_eq!(
+            warnings[1].message,
+            "Proper name 'TailwindCSS' should be 'Tailwind CSS'"
+        );
+        assert_eq!(rule.fix(&ctx).unwrap(), expected);
+    }
+
+    #[test]
+    fn joined_variants_restore_more_than_one_space() {
+        let rule = joined_variant_rule(&["Mac OS X"]);
+        let content = "The installer fails on MacOSX 10.6.\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].message, "Proper name 'MacOSX' should be 'Mac OS X'");
+        assert_eq!(rule.fix(&ctx).unwrap(), "The installer fails on Mac OS X 10.6.\n");
+    }
+
+    #[test]
+    fn joined_variants_respect_exclusions_and_word_boundaries() {
+        let rule = joined_variant_rule(&["Tailwind CSS"]);
+        let content = "Install the `tailwindcss` package.\n\
+                       See the [installation guide](https://example.com/tailwindcss).\n\
+                       The project defines MyTailwindCSS and TailwindCSSPlugin.";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert!(warnings.is_empty(), "Unexpected warnings: {warnings:?}");
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+
+    #[test]
+    fn joined_variants_do_not_join_separate_words() {
+        let rule = joined_variant_rule(&["WebSocket"]);
+        let content = "The client opens a web socket.";
+        let ctx = create_context(content);
+
+        assert!(rule.check(&ctx).unwrap().is_empty());
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+
+    #[test]
+    fn joined_variants_preserve_explicitly_listed_spellings() {
+        let rule = joined_variant_rule(&["VS Code", "VSCode"]);
+        let content = "Open the cloned repository in VSCode.\n\
+                       Close VS Code when you're done.\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert!(warnings.is_empty(), "Unexpected warnings: {warnings:?}");
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+
+    #[test]
+    fn joined_variants_do_not_match_an_empty_variant() {
+        let rule = joined_variant_rule(&[" "]);
+        let content = "This text should stay unchanged.\n";
+        let ctx = create_context(content);
+
+        assert!(rule.check(&ctx).unwrap().is_empty());
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+
+    #[test]
+    fn joined_variants_do_not_match_names_with_only_leading_or_trailing_spaces() {
+        let rule = joined_variant_rule(&[" Foo", "Bar ", "  Baz   "]);
+        let content = "foo\nbar\nbaz\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert!(warnings.is_empty(), "Unexpected warnings: {warnings:?}");
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+
+    #[test]
+    fn joined_variants_preserve_leading_and_trailing_spaces() {
+        let rule = joined_variant_rule(&[" VS Code", "Tailwind CSS  ", "  Stack Overflow "]);
+        let content = "Compare ( vscode), (tailwindcss  ), and (  stackoverflow ).\n\
+                       Leave (vscode), (tailwindcss), and (stackoverflow) alone.\n";
+        let expected = "Compare ( VS Code), (Tailwind CSS  ), and (  Stack Overflow ).\n\
+                        Leave (vscode), (tailwindcss), and (stackoverflow) alone.\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(
+            warnings.len(),
+            3,
+            "Only spellings with the configured leading and trailing spaces should be flagged, got: {warnings:?}"
+        );
+        assert_eq!(rule.fix(&ctx).unwrap(), expected);
     }
 
     #[test]

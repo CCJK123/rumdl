@@ -3892,6 +3892,16 @@
           },
           "default": []
         },
+        "joined-variants": {
+          "description": "Check for missing spaces when the words in a configured name are joined.",
+          "type": "boolean",
+          "default": false
+        },
+        "joined_variants": {
+          "description": "Check for missing spaces when the words in a configured name are joined.",
+          "type": "boolean",
+          "default": false
+        },
         "names": {
           "description": "Names with the capitalization they should always have, e.g.\n`[\"JavaScript\", \"GitHub\", \"Node.js\"]`. Every other spelling of the same name\nin the document is reported.",
           "type": "array",
