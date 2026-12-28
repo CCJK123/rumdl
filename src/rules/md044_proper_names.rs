@@ -1234,6 +1234,7 @@ impl Rule for MD044ProperNames {
             });
 
         let mut positions = SourcePositions::new(content, &ctx.lines);
+        let mut headings = None;
         let warnings = violations
             .into_iter()
             .map(|(line, column, found_name, proper_name_index)| {
@@ -1249,15 +1250,25 @@ impl Rule for MD044ProperNames {
                 // offset within the line so they are correct on multi-byte lines.
                 let char_col = positions.column_on_line(line - 1, byte_start) + 1;
                 // Only joined variants remove ASCII spaces from the configured name.
-                let restores_spaces =
+                let is_joined_variant =
                     self.config.joined_variants && proper_name.matches(' ').count() > found_name.matches(' ').count();
-                let changes_reference_label = restores_spaces
-                    && (Self::overlaps_shorthand_reference(&mut shorthand_links, byte_start, byte_end)
-                        || Self::overlaps_shorthand_reference(&mut shorthand_images, byte_start, byte_end)
-                        || mkdocs_shorthand.as_mut().is_some_and(|(links, images)| {
-                            Self::overlaps_shorthand_reference(links, byte_start, byte_end)
-                                || Self::overlaps_shorthand_reference(images, byte_start, byte_end)
-                        }));
+                let withhold_fix = is_joined_variant
+                    && ({
+                        // Link text or image alt text can also serve as the reference label.
+                        Self::overlaps_shorthand_reference(&mut shorthand_links, byte_start, byte_end)
+                            || Self::overlaps_shorthand_reference(&mut shorthand_images, byte_start, byte_end)
+                            || mkdocs_shorthand.as_mut().is_some_and(|(links, images)| {
+                                Self::overlaps_shorthand_reference(links, byte_start, byte_end)
+                                    || Self::overlaps_shorthand_reference(images, byte_start, byte_end)
+                            })
+                    } || {
+                        // Restoring spaces in a heading can change its anchor.
+                        let headings = headings.get_or_insert_with(|| ctx.headings().peekable());
+                        while headings.peek().is_some_and(|heading| heading.line_num < line) {
+                            headings.next();
+                        }
+                        headings.peek().is_some_and(|heading| heading.first_line_num() <= line)
+                    });
                 LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line,
@@ -1266,7 +1277,7 @@ impl Rule for MD044ProperNames {
                     end_column: char_col + found_name.chars().count(),
                     message: format!("Proper name '{found_name}' should be '{proper_name}'"),
                     severity: Severity::Warning,
-                    fix: (!changes_reference_label).then(|| Fix::new(byte_start..byte_end, proper_name.clone())),
+                    fix: (!withhold_fix).then(|| Fix::new(byte_start..byte_end, proper_name.clone())),
                 }
             })
             .collect();
@@ -1689,6 +1700,38 @@ mod tests {
             warnings.len(),
             3,
             "Only spellings with the configured leading and trailing spaces should be flagged, got: {warnings:?}"
+        );
+        assert_eq!(rule.fix(&ctx).unwrap(), expected);
+    }
+
+    #[test]
+    fn joined_variants_warn_without_fixing_headings() {
+        let rule = joined_variant_rule(&["VS Code", "Tailwind CSS"]);
+        let content = "# VSCode and tailwind css\n\
+                       \n\
+                       Install TailwindCSS\n\
+                       locally\n\
+                       ---\n\
+                       \n\
+                       > ## VSCode\n";
+        let expected = "# VSCode and Tailwind CSS\n\
+                        \n\
+                        Install TailwindCSS\n\
+                        locally\n\
+                        ---\n\
+                        \n\
+                        > ## VSCode\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        let fixes: Vec<_> = warnings
+            .iter()
+            .map(|warning| (warning.line, warning.fix.is_some()))
+            .collect();
+        assert_eq!(
+            fixes,
+            [(1, false), (1, true), (3, false), (7, false)],
+            "Unexpected warnings or fixes: {warnings:?}"
         );
         assert_eq!(rule.fix(&ctx).unwrap(), expected);
     }
