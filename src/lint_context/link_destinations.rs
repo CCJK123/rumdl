@@ -304,8 +304,14 @@ impl<'a> LintContext<'a> {
             .map(|&index| self.definition_candidates[index].label.as_str())
     }
 
-    /// Labels Python-Markdown can read inside a paragraph or an indented container.
+    /// Folded labels Python-Markdown can read inside a paragraph or an indented container.
     pub(crate) fn mkdocs_reference_labels(&self) -> impl Iterator<Item = String> + '_ {
+        self.mkdocs_reference_label_spellings()
+            .map(super::link_parser::fold_label)
+    }
+
+    /// The same labels as written, with internal whitespace intact.
+    pub(crate) fn mkdocs_reference_label_spellings(&self) -> impl Iterator<Item = &str> + '_ {
         let is_markdown = |info: &super::LineInfo, line, offset| {
             !info.in_markdown_span && !info.in_table_block && self.is_body_markdown(line, offset)
         };
@@ -360,7 +366,7 @@ impl<'a> LintContext<'a> {
                             && is_markdown(next, index + 2, next.byte_offset)
                     })
                     .map(|next| &self.content[start..next.byte_offset + next.byte_len]);
-                super::link_parser::mkdocs_reference_label(line, with_continuation).map(super::link_parser::fold_label)
+                super::link_parser::mkdocs_reference_label(line, with_continuation)
             })
     }
 

@@ -587,6 +587,26 @@ impl MD044ProperNames {
         references.peek().is_some_and(|&(ref_start, _)| ref_start < end)
     }
 
+    fn mkdocs_shorthand_key(label: &str) -> Option<String> {
+        // Python-Markdown trims definitions but not uses, and collapses
+        // whitespace only at the use site.
+        if label.trim() != label {
+            return None;
+        }
+        let key = label.to_lowercase();
+        if !key.contains("  ") && !key.contains(|c: char| c.is_whitespace() && c != ' ') {
+            return Some(key);
+        }
+        let mut collapsed = String::with_capacity(key.len());
+        for word in key.split_whitespace() {
+            if !collapsed.is_empty() {
+                collapsed.push(' ');
+            }
+            collapsed.push_str(word);
+        }
+        Some(collapsed)
+    }
+
     /// Check if a byte position is within a link URL (not link text)
     ///
     /// Link text should be checked for proper names, but URLs should be skipped.
@@ -1180,6 +1200,39 @@ impl Rule for MD044ProperNames {
             .map(|image| (image.byte_offset, image.byte_end))
             .peekable();
 
+        // Python-Markdown can resolve references defined immediately after
+        // paragraph text, even when the CommonMark parser leaves them unresolved.
+        let mkdocs_labels = std::cell::LazyCell::new(|| {
+            ctx.mkdocs_reference_label_spellings()
+                .map(str::to_lowercase)
+                .collect::<HashSet<_>>()
+        });
+        let mkdocs_shorthand_span = |kind, start, end, label: &str| {
+            if !is_shorthand(kind, start, end) {
+                return None;
+            }
+            let key = Self::mkdocs_shorthand_key(label)?;
+            mkdocs_labels.contains(&key).then_some((start, end))
+        };
+        let mut mkdocs_shorthand = (self.config.joined_variants && ctx.flavor == crate::config::MarkdownFlavor::MkDocs)
+            .then(|| {
+                let links = ctx
+                    .unresolved_links()
+                    .iter()
+                    .filter_map(|link| {
+                        mkdocs_shorthand_span(link.link_type, link.byte_offset, link.byte_end, &link.text)
+                    })
+                    .peekable();
+                let images = ctx
+                    .unresolved_images()
+                    .iter()
+                    .filter_map(|image| {
+                        mkdocs_shorthand_span(image.link_type, image.byte_offset, image.byte_end, &image.alt_text)
+                    })
+                    .peekable();
+                (links, images)
+            });
+
         let mut positions = SourcePositions::new(content, &ctx.lines);
         let warnings = violations
             .into_iter()
@@ -1200,7 +1253,11 @@ impl Rule for MD044ProperNames {
                     self.config.joined_variants && proper_name.matches(' ').count() > found_name.matches(' ').count();
                 let changes_reference_label = restores_spaces
                     && (Self::overlaps_shorthand_reference(&mut shorthand_links, byte_start, byte_end)
-                        || Self::overlaps_shorthand_reference(&mut shorthand_images, byte_start, byte_end));
+                        || Self::overlaps_shorthand_reference(&mut shorthand_images, byte_start, byte_end)
+                        || mkdocs_shorthand.as_mut().is_some_and(|(links, images)| {
+                            Self::overlaps_shorthand_reference(links, byte_start, byte_end)
+                                || Self::overlaps_shorthand_reference(images, byte_start, byte_end)
+                        }));
                 LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line,
@@ -1683,6 +1740,44 @@ mod tests {
         let ctx = create_context(content);
 
         assert_eq!(rule.fix(&ctx).unwrap(), expected);
+    }
+
+    #[test]
+    fn joined_variants_warn_without_fixing_mkdocs_only_references() {
+        let rule = joined_variant_rule(&["VS Code"]);
+        // Python-Markdown reads definitions immediately after paragraph text
+        // and collapses whitespace in references, not in definitions.
+        let content = "Open the cloned repository in [vscode].\n\
+                       ![vscode  screenshot][]\n\
+                       Use [vscode tips] as the search term.\n\
+                       \n\
+                       <!-- rumdl-disable MD044 -->\n\
+                       \n\
+                       Setup resources:\n\
+                       [vscode]: guide.md\n\
+                       [vscode screenshot]: screenshot.png\n\
+                       [vscode  tips]: tips.md\n";
+        let expected = "Open the cloned repository in [vscode].\n\
+                        ![vscode  screenshot][]\n\
+                        Use [VS Code tips] as the search term.\n\
+                        \n\
+                        <!-- rumdl-disable MD044 -->\n\
+                        \n\
+                        Setup resources:\n\
+                        [vscode]: guide.md\n\
+                        [vscode screenshot]: screenshot.png\n\
+                        [vscode  tips]: tips.md\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+
+        let warnings = rule.check(&ctx).unwrap();
+        let reference_warnings: Vec<_> = warnings.iter().filter(|warning| warning.line <= 2).collect();
+        let lines: Vec<_> = reference_warnings.iter().map(|warning| warning.line).collect();
+        assert_eq!(lines, [1, 2]);
+        assert_eq!(rule.fix(&ctx).unwrap(), expected);
+        assert!(
+            reference_warnings.iter().all(|warning| warning.fix.is_none()),
+            "Unexpected fixes: {reference_warnings:?}"
+        );
     }
 
     #[test]
