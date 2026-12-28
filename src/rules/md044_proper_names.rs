@@ -1508,6 +1508,30 @@ mod tests {
     }
 
     #[test]
+    fn joined_variants_respect_whole_words() {
+        let rule = MD044ProperNames::from_config_struct(MD044Config {
+            names: vec!["VS Code".to_string()],
+            whole_words: true,
+            joined_variants: true,
+            ..Default::default()
+        });
+        let content = "Open the cloned repository in vscode.\n\
+                       The project defines open-vscode-workspace and open_vscode_workspace.\n";
+        let expected = "Open the cloned repository in VS Code.\n\
+                        The project defines open-vscode-workspace and open_vscode_workspace.\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "Only standalone vscode should be flagged, got: {warnings:?}"
+        );
+        assert_eq!(warnings[0].message, "Proper name 'vscode' should be 'VS Code'");
+        assert_eq!(rule.fix(&ctx).unwrap(), expected);
+    }
+
+    #[test]
     fn joined_variants_do_not_join_separate_words() {
         let rule = joined_variant_rule(&["WebSocket"]);
         let content = "The client opens a web socket.";
