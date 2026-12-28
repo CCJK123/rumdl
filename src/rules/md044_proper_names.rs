@@ -2,8 +2,9 @@ use crate::utils::fast_hash;
 use crate::utils::regex_cache::{escape_regex, get_cached_regex};
 
 use crate::lint_context::SourcePositions;
-use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
+use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::frontmatter_values;
+use pulldown_cmark::LinkType;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -139,7 +140,8 @@ impl FallbackDelimiters {
 ///
 /// When fixing issues, this rule replaces incorrect capitalization with the correct form
 /// as defined in the configuration. This rule also restores missing dots in dotless variants
-/// of configured names, and missing spaces in joined variants if `joined-variants` is enabled.
+/// of configured names, and conditionally restores missing spaces in joined variants if
+/// `joined-variants` is enabled.
 ///
 #[derive(Clone)]
 pub struct MD044ProperNames {
@@ -575,6 +577,16 @@ impl MD044ProperNames {
         violations
     }
 
+    fn overlaps_shorthand_reference(
+        references: &mut std::iter::Peekable<impl Iterator<Item = (usize, usize)>>,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        // Violations and reference starts are both in document order.
+        while references.next_if(|&(_, ref_end)| ref_end <= start).is_some() {}
+        references.peek().is_some_and(|&(ref_start, _)| ref_start < end)
+    }
+
     /// Check if a byte position is within a link URL (not link text)
     ///
     /// Link text should be checked for proper names, but URLs should be skipped.
@@ -583,8 +595,6 @@ impl MD044ProperNames {
     /// For `[[page]]` (WikiLinks) - check the page name, skip brackets
     /// For `[[page|text]]` - check text, skip the page name it resolves to
     fn is_in_link(ctx: &crate::lint_context::LintContext, byte_pos: usize) -> bool {
-        use pulldown_cmark::LinkType;
-
         if let Some(link) = ctx.link_containing(byte_pos) {
             // WikiLinks [[text]] start with '[[', regular links [text] start with '['
             let (text_start, text_end) = if matches!(link.link_type, LinkType::WikiLink { .. }) {
@@ -1150,6 +1160,26 @@ impl Rule for MD044ProperNames {
         }
         let violations = self.find_name_violations(ctx);
 
+        // Unresolved references are not in `ctx.links()` or `ctx.images()`.
+        let is_shorthand = |kind, start, end| match kind {
+            LinkType::Collapsed | LinkType::Shortcut | LinkType::CollapsedUnknown | LinkType::ShortcutUnknown => true,
+            // The regex fallback records `[text][]` as a full reference.
+            LinkType::Reference => content.as_bytes()[start..end].ends_with(b"][]"),
+            _ => false,
+        };
+        let mut shorthand_links = ctx
+            .links()
+            .iter()
+            .filter(|link| is_shorthand(link.link_type, link.byte_offset, link.byte_end))
+            .map(|link| (link.byte_offset, link.byte_end))
+            .peekable();
+        let mut shorthand_images = ctx
+            .images()
+            .iter()
+            .filter(|image| is_shorthand(image.link_type, image.byte_offset, image.byte_end))
+            .map(|image| (image.byte_offset, image.byte_end))
+            .peekable();
+
         let mut positions = SourcePositions::new(content, &ctx.lines);
         let warnings = violations
             .into_iter()
@@ -1165,6 +1195,12 @@ impl Rule for MD044ProperNames {
                 // The displayed columns are character offsets; convert from the byte
                 // offset within the line so they are correct on multi-byte lines.
                 let char_col = positions.column_on_line(line - 1, byte_start) + 1;
+                // Only joined variants remove ASCII spaces from the configured name.
+                let restores_spaces =
+                    self.config.joined_variants && proper_name.matches(' ').count() > found_name.matches(' ').count();
+                let changes_reference_label = restores_spaces
+                    && (Self::overlaps_shorthand_reference(&mut shorthand_links, byte_start, byte_end)
+                        || Self::overlaps_shorthand_reference(&mut shorthand_images, byte_start, byte_end));
                 LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line,
@@ -1173,12 +1209,20 @@ impl Rule for MD044ProperNames {
                     end_column: char_col + found_name.chars().count(),
                     message: format!("Proper name '{found_name}' should be '{proper_name}'"),
                     severity: Severity::Warning,
-                    fix: Some(Fix::new(byte_start..byte_end, proper_name.clone())),
+                    fix: (!changes_reference_label).then(|| Fix::new(byte_start..byte_end, proper_name.clone())),
                 }
             })
             .collect();
 
         Ok(warnings)
+    }
+
+    fn fix_capability(&self) -> FixCapability {
+        if self.config.joined_variants {
+            FixCapability::ConditionallyFixable
+        } else {
+            FixCapability::FullyFixable
+        }
     }
 
     fn fixes_from_diagnostics(&self) -> bool {
@@ -1589,6 +1633,55 @@ mod tests {
             3,
             "Only spellings with the configured leading and trailing spaces should be flagged, got: {warnings:?}"
         );
+        assert_eq!(rule.fix(&ctx).unwrap(), expected);
+    }
+
+    #[test]
+    fn joined_variants_warn_without_fixing_collapsed_and_shortcut_references() {
+        let rule = joined_variant_rule(&["VS Code"]);
+        let content = "See the [vscode][] setup guide.\n\
+                       Open the cloned repository in [vscode].\n\
+                       ![vscode screenshot][]\n\
+                       ![vscode logo]\n\
+                       \n\
+                       [vscode]: guide.md\n\
+                       [vscode screenshot]: screenshot.png\n\
+                       [vscode logo]: logo.png\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        let lines: Vec<_> = warnings.iter().map(|warning| warning.line).collect();
+        assert_eq!(lines, [1, 2, 3, 4]);
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.message == "Proper name 'vscode' should be 'VS Code'"),
+            "Unexpected warnings: {warnings:?}"
+        );
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+        assert!(
+            warnings.iter().all(|warning| warning.fix.is_none()),
+            "Unexpected fixes: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn joined_variants_fix_full_reference_text_and_unresolved_brackets() {
+        let rule = joined_variant_rule(&["VS Code"]);
+        let content = "See the [vscode][vscode] setup guide.\n\
+                       ![vscode screenshot][screenshot]\n\
+                       Use [vscode tips] as the search term.\n\
+                       \n\
+                       [vscode]: guide.md\n\
+                       [screenshot]: screenshot.png\n";
+        let expected = "See the [VS Code][vscode] setup guide.\n\
+                        ![VS Code screenshot][screenshot]\n\
+                        Use [VS Code tips] as the search term.\n\
+                        \n\
+                        [vscode]: guide.md\n\
+                        [screenshot]: screenshot.png\n";
+        let ctx = create_context(content);
+
         assert_eq!(rule.fix(&ctx).unwrap(), expected);
     }
 
