@@ -577,7 +577,7 @@ impl MD044ProperNames {
         violations
     }
 
-    fn overlaps_shorthand_reference(
+    fn overlaps_reference_span(
         references: &mut std::iter::Peekable<impl Iterator<Item = (usize, usize)>>,
         start: usize,
         end: usize,
@@ -1187,10 +1187,13 @@ impl Rule for MD044ProperNames {
             LinkType::Reference => content.as_bytes()[start..end].ends_with(b"][]"),
             _ => false,
         };
-        let mut shorthand_links = ctx
+        let mut links_with_shared_labels = ctx
             .links()
             .iter()
-            .filter(|link| is_shorthand(link.link_type, link.byte_offset, link.byte_end))
+            .filter(|link| {
+                matches!(link.link_type, LinkType::WikiLink { has_pothole: false })
+                    || is_shorthand(link.link_type, link.byte_offset, link.byte_end)
+            })
             .map(|link| (link.byte_offset, link.byte_end))
             .peekable();
         let mut shorthand_images = ctx
@@ -1254,12 +1257,12 @@ impl Rule for MD044ProperNames {
                     self.config.joined_variants && proper_name.matches(' ').count() > found_name.matches(' ').count();
                 let withhold_fix = is_joined_variant
                     && ({
-                        // Link text or image alt text can also serve as the reference label.
-                        Self::overlaps_shorthand_reference(&mut shorthand_links, byte_start, byte_end)
-                            || Self::overlaps_shorthand_reference(&mut shorthand_images, byte_start, byte_end)
+                        // In shorthand references and plain wikilinks, the text also identifies the target.
+                        Self::overlaps_reference_span(&mut links_with_shared_labels, byte_start, byte_end)
+                            || Self::overlaps_reference_span(&mut shorthand_images, byte_start, byte_end)
                             || mkdocs_shorthand.as_mut().is_some_and(|(links, images)| {
-                                Self::overlaps_shorthand_reference(links, byte_start, byte_end)
-                                    || Self::overlaps_shorthand_reference(images, byte_start, byte_end)
+                                Self::overlaps_reference_span(links, byte_start, byte_end)
+                                    || Self::overlaps_reference_span(images, byte_start, byte_end)
                             })
                     } || {
                         // Restoring spaces in a heading can change its anchor.
@@ -1763,6 +1766,26 @@ mod tests {
             warnings.iter().all(|warning| warning.fix.is_none()),
             "Unexpected fixes: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn joined_variants_preserve_wikilink_targets() {
+        let rule = joined_variant_rule(&["VS Code"]);
+        let content = "[[vscode]]\n[[vscode|vscode]]\n";
+        let expected = "[[vscode]]\n[[vscode|VS Code]]\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        let fixes: Vec<_> = warnings
+            .iter()
+            .map(|warning| (warning.line, warning.fix.is_some()))
+            .collect();
+        assert_eq!(
+            fixes,
+            [(1, false), (2, true)],
+            "Unexpected warnings or fixes: {warnings:?}"
+        );
+        assert_eq!(rule.fix(&ctx).unwrap(), expected);
     }
 
     #[test]
